@@ -4,6 +4,9 @@ import {
   refreshTokenService,
   logoutService,
   changePasswordService,
+  forgetPasswordService,
+  verifyResetOtpService,
+  resetPasswordService,
 } from "./auth.service.js";
 import successResponse from "../../utils/successResponse.js";
 
@@ -51,6 +54,31 @@ export const changePassword = async (req, res) => {
     req.body.current_password,
     req.body.new_password,
   );
+
+  successResponse(res, 200, result);
+};
+
+export const forgetPassword = async (req, res) => {
+  const email = req.body.email;
+  const result = await forgetPasswordService(email);
+
+  successResponse(res, 202, result);
+};
+
+export const verifyResetOtp = async (req, res) => {
+  const { email, otp } = req.body;
+
+  const result = await verifyResetOtpService(email, otp);
+
+  successResponse(res, 200, result.message, {
+    resetToken: result.resetToken,
+  });
+};
+
+export const resetPassword = async (req, res) => {
+  const { email, resetToken, newPassword } = req.body;
+
+  const result = await resetPasswordService(email, resetToken, newPassword);
 
   successResponse(res, 200, result);
 };
