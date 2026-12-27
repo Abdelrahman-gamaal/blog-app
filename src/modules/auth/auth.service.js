@@ -11,6 +11,11 @@ import crypto, { hash } from "node:crypto";
 import jwt from "jsonwebtoken";
 import sequelize from "../../config/database.js";
 import { Op } from "sequelize";
+import { generateOTP, hashOTP } from "../../utils/otp.js";
+import { storeOTP, verifyOTP } from "../../services/otp.service.js";
+import { sendEmail } from "../../services/email.service.js";
+import { generateResetToken, hashResetToken } from "../../utils/resetToken.js";
+import { consumeResetToken } from "../../services/resetToken.service.js";
 //===========================================================
 
 // sign up
@@ -76,9 +81,12 @@ export const signinService = async (email, password) => {
     throw new AppError("Invalid email or password", 400);
   }
 
+  const familyId = crypto.randomUUID();
+
   // genrate tokens
-  const accessToken = await generateAccessToken(existingUser.id);
-  const createRefreshToken = await genrateRefreshToken(existingUser.id);
+  const accessToken = generateAccessToken(existingUser.id, familyId);
+
+  const createRefreshToken = genrateRefreshToken(existingUser.id);
   console.log(1);
 
   // hash refresh token
@@ -89,7 +97,7 @@ export const signinService = async (email, password) => {
   console.log(2);
 
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-  const familyId = crypto.randomUUID();
+
   // recorded refresh token hash
   await refreshToken.create({
     userId: existingUser.id,
@@ -186,8 +194,10 @@ export const refreshTokenService = async (rfreshToken) => {
     );
 
     // 8. Generate New Tokens
-    const newAccessToken = generateAccessToken(refreshTokenExist.userId);
-
+    const newAccessToken = generateAccessToken(
+      refreshTokenExist.userId,
+      refreshTokenExist.familyId,
+    );
     const newRefreshToken = genrateRefreshToken(refreshTokenExist.userId);
 
     // 9. Hash New Refresh Token
@@ -293,48 +303,44 @@ export const logoutService = async (
 };
 
 //============================================================================
+
 export const changePasswordService = async (
   userId,
   currentPassword,
   newPassword,
 ) => {
-  // check if current password is correct
-  const isCorrect = await bcrypt.compare(currentPassword, hashedPassword);
-  if (!isCorrect) {
-    throw new AppError("Current password is incorrect", 400);
-  }
-  // check if user dosnt enter the same password
-  if (currentPassword === newPassword) {
-    throw new AppError("New password must be different", 400);
-  }
-  //hash new password
-  const hashedNewPassword = await bcrypt.hash(newPassword, 10);
-
   await sequelize.transaction(async (transaction) => {
-    // Step 1: Lock user row
     const userRecord = await user.findByPk(userId, {
       transaction,
       lock: transaction.LOCK.UPDATE,
     });
 
-    // Step 2: Check user existence
     if (!userRecord) {
       throw new AppError("User not found", 404);
     }
 
-    // Step 3: Update password
+    const isCorrect = await bcrypt.compare(
+      currentPassword,
+      userRecord.passwordHash,
+    );
+
+    if (!isCorrect) {
+      throw new AppError("Current password is incorrect", 400);
+    }
+
+    if (currentPassword === newPassword) {
+      throw new AppError("New password must be different", 400);
+    }
+
+    const hashedNewPassword = await bcrypt.hash(newPassword, 10);
+
     await userRecord.update(
-      {
-        passwordHash: hashedNewPassword,
-      },
+      { passwordHash: hashedNewPassword },
       { transaction },
     );
 
-    // Step 4: Revoke all active refresh tokens
     await refreshToken.update(
-      {
-        revokedAt: new Date(),
-      },
+      { revokedAt: new Date() },
       {
         where: {
           userId,
@@ -343,7 +349,132 @@ export const changePasswordService = async (
         transaction,
       },
     );
-  }); // Automatic COMMIT or ROLLBACK
+  });
 
   return "Password changed successfully";
+};
+export const forgetPasswordService = async (email) => {
+  const message = "If the email is registered, a reset code will be sent.";
+
+  const userRecord = await user.findOne({
+    where: { email },
+    attributes: ["id", "email"],
+  });
+
+  if (!userRecord) {
+    return message;
+  }
+
+  const purpose = "password-reset";
+
+  const otp = generateOTP();
+
+  const otpHash = hashOTP(otp, userRecord.id, purpose);
+
+  const stored = await storeOTP(userRecord.id, purpose, otpHash);
+
+  if (!stored) {
+    return message;
+  }
+
+  await sendEmail({
+    to: userRecord.email,
+    subject: "Password Reset",
+    text: `Your password reset code is ${otp}. It expires in 5 minutes.`,
+  });
+
+  return message;
+};
+
+export const verifyResetOtpService = async (email, otp) => {
+  const userRecord = await user.findOne({
+    where: { email },
+    attributes: ["id", "email"],
+  });
+
+  if (!userRecord) {
+    throw new AppError("Invalid or expired OTP", 400);
+  }
+
+  const purpose = "password-reset";
+
+  const otpHash = hashOTP(otp, userRecord.id, purpose);
+
+  const resetToken = generateResetToken();
+
+  const resetTokenHash = hashResetToken(resetToken);
+
+  const verified = await verifyOTP(
+    userRecord.id,
+    purpose,
+    otpHash,
+    resetTokenHash,
+  );
+
+  if (!verified) {
+    throw new AppError("Invalid or expired OTP", 400);
+  }
+
+  return {
+    resetToken,
+    message: "OTP verified successfully",
+  };
+};
+
+//=================================================================
+
+export const resetPasswordService = async (email, resetToken, newPassword) => {
+  const existingUser = await user.findOne({
+    where: { email },
+    attributes: ["id"],
+  });
+
+  if (!existingUser) {
+    throw new AppError("Invalid or expired reset token", 400);
+  }
+
+  // Step 1: Hash reset token
+  const resetTokenHash = hashResetToken(resetToken);
+
+  // Step 2: Verify and consume reset token
+  const consumed = await consumeResetToken(existingUser.id, resetTokenHash);
+
+  if (!consumed) {
+    throw new AppError("Invalid or expired reset token", 400);
+  }
+
+  // Step 3: Hash new password
+  const hashedNewPassword = await bcrypt.hash(newPassword, 10);
+
+  // Step 4: Database transaction
+  await sequelize.transaction(async (transaction) => {
+    const userRecord = await user.findByPk(existingUser.id, {
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+
+    if (!userRecord) {
+      throw new AppError("Invalid or expired reset token", 400);
+    }
+
+    // Update password
+    await userRecord.update(
+      { passwordHash: hashedNewPassword },
+      { transaction },
+    );
+
+    // Revoke refresh tokens
+    await refreshToken.update(
+      { revokedAt: new Date() },
+      {
+        where: {
+          userId: existingUser.id,
+          revokedAt: null,
+        },
+        transaction,
+      },
+    );
+  });
+
+  return "Password reset successfully";
 };
